@@ -73,7 +73,7 @@ const Layout: FC<PropsWithChildren<{ roomId?: string }>> = ({ children, roomId }
       <meta charset="UTF-8" />
       <meta name="viewport" content="width=device-width, initial-scale=1.0" />
       <title>Shamo - Shared Money Management</title>
-      <link rel="manifest" href="/manifest.webmanifest" />
+      <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
       <link rel="icon" href="/favicon.ico" sizes="any" />
       <link rel="icon" type="image/png" href="/icon.png" />
       <link rel="apple-touch-icon" href="/icon.png" />
@@ -86,7 +86,7 @@ const Layout: FC<PropsWithChildren<{ roomId?: string }>> = ({ children, roomId }
     <body class="bg-slate-50 text-slate-900 min-h-screen antialiased">
       <nav class="bg-indigo-900 text-white p-4 sticky top-0 z-50 shadow-md">
         <div class="max-w-xl mx-auto flex justify-between items-center">
-          <a href="/" class="text-xl font-black tracking-tighter flex items-center gap-1">🦆 Shamo</a>
+          <a href="/" class="text-xl font-black tracking-tighter flex items-center gap-1"><img src="/icon.png" alt="" class="w-7 h-7 rounded-md" /> Shamo</a>
           {roomId && (
             <a href={`/rooms/${roomId}/users`} class="text-xs bg-indigo-700 hover:bg-indigo-600 transition px-3 py-2 rounded-full font-bold flex items-center gap-1">
               ➕ メンバー追加 / 招待
@@ -220,7 +220,7 @@ app.get('/', async (c) => {
     <Layout>
       <div class="text-center py-8 space-y-4">
         <h1 class="text-4xl font-extrabold tracking-tight text-slate-900">共有でお金を<br />管理する。</h1>
-        <p class="text-sm text-slate-500 max-w-sm mx-auto">割り勘や旅費の精算に。ログインやアプリのインストールは不要。ルームURLを共有するだけ。</p>
+        <p class="text-sm text-slate-500 max-w-sm mx-auto">割り勘や旅費の精算に。メンバーだけが見られる共有家計簿。</p>
         {currentUser && (
           <p class="text-xs text-slate-400">ログイン中: {currentUser.name}</p>
         )}
@@ -284,6 +284,20 @@ app.post('/rooms', async (c) => {
 
   return c.redirect(`/rooms/${roomId}`)
 })
+
+// ルーム配下はメンバーだけアクセスできる
+const requireRoomMember = async (c: any, next: any) => {
+  const roomId = c.req.param('id')
+  const currentUser = await getCurrentUser(c)
+  if (!currentUser) return c.text('ユーザーが紐付けられていません。', 403)
+  const member = await c.env.DB.prepare(
+    'SELECT 1 FROM room_users WHERE room_id = ? AND user_id = ?'
+  ).bind(roomId, currentUser.user_id).first()
+  if (!member) return c.text('このルームのメンバーではありません。', 403)
+  await next()
+}
+app.use('/rooms/:id', requireRoomMember)
+app.use('/rooms/:id/*', requireRoomMember)
 
 // 3. Room Dashboard (直近20件のみ表示 💡)
 app.get('/rooms/:id', async (c) => {
