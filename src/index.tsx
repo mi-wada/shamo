@@ -129,6 +129,17 @@ const PaymentItem: FC<{ p: Payment; roomId: string }> = ({ p, roomId }) => (
 // 1. Landing / Room Creation
 app.get('/', async (c) => {
   const currentUser = await getCurrentUser(c)
+  const rooms = currentUser
+    ? (await c.env.DB.prepare(`
+        SELECT r.*,
+               (SELECT COUNT(*) FROM room_users ru2 WHERE ru2.room_id = r.id) AS member_count,
+               (SELECT COALESCE(SUM(amount), 0) FROM payments pay WHERE pay.room_id = r.id) AS total_amount
+        FROM rooms r
+        JOIN room_users ru ON ru.room_id = r.id
+        WHERE ru.user_id = ?
+        ORDER BY r.created_at DESC
+      `).bind(currentUser.user_id).all<Room & { member_count: number; total_amount: number }>()).results
+    : []
 
   return c.html(
     <Layout>
@@ -140,6 +151,26 @@ app.get('/', async (c) => {
         )}
       </div>
 
+
+      {rooms.length > 0 && (
+        <section class="space-y-3">
+          <h2 class="text-sm font-bold text-slate-400 uppercase tracking-wider">🏠 あなたのルーム ({rooms.length}件)</h2>
+          <div class="space-y-2">
+            {rooms.map(r => (
+              <a href={`/rooms/${r.id}`} class="block bg-white p-4 rounded-2xl border border-slate-200/60 shadow-sm hover:border-indigo-300 transition">
+                <div class="flex items-center justify-between gap-3">
+                  <div class="flex items-center gap-2 min-w-0">
+                    <span class="text-xl">{r.emoji}</span>
+                    <span class="font-bold text-slate-800 truncate">{r.name}</span>
+                  </div>
+                  <span class="font-mono font-black text-indigo-600 shrink-0">¥{r.total_amount.toLocaleString()}</span>
+                </div>
+                <div class="text-xs text-slate-400 mt-1">メンバー {r.member_count}人</div>
+              </a>
+            ))}
+          </div>
+        </section>
+      )}
 
       <form method="post" action="/rooms" class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200/60 space-y-4">
         <h2 class="text-lg font-bold text-slate-800">新しいルームを作成</h2>
