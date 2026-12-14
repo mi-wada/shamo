@@ -74,6 +74,7 @@ const Layout: FC<PropsWithChildren<{ roomId?: string }>> = ({ children, roomId }
       <meta name="viewport" content="width=device-width, initial-scale=1.0" />
       <title>Shamo - Shared Money Management</title>
       <link rel="manifest" href="/manifest.webmanifest" />
+      <link rel="icon" href="/favicon.ico" sizes="any" />
       <link rel="icon" type="image/png" href="/icon.png" />
       <link rel="apple-touch-icon" href="/icon.png" />
       <meta name="theme-color" content="#312e81" />
@@ -167,6 +168,26 @@ app.get('/icon.png', (c) => {
   return c.body(bytes, 200, { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400' })
 })
 
+app.get('/favicon.ico', (c) => {
+  const png = Uint8Array.from(atob(ICON_PNG_BASE64), (ch) => ch.charCodeAt(0))
+  // ICOコンテナにPNGを包む（width/height 0 = 256以上）
+  const ico = new Uint8Array(22 + png.length)
+  const view = new DataView(ico.buffer)
+  view.setUint16(0, 0, true) // reserved
+  view.setUint16(2, 1, true) // type: icon
+  view.setUint16(4, 1, true) // count
+  ico[6] = 0 // width
+  ico[7] = 0 // height
+  ico[8] = 0 // palette
+  ico[9] = 0 // reserved
+  view.setUint16(10, 1, true) // color planes
+  view.setUint16(12, 32, true) // bits per pixel
+  view.setUint32(14, png.length, true)
+  view.setUint32(18, 22, true) // offset
+  ico.set(png, 22)
+  return c.body(ico, 200, { 'Content-Type': 'image/x-icon', 'Cache-Control': 'public, max-age=86400' })
+})
+
 app.get('/manifest.webmanifest', (c) => c.json({
   name: 'Shamo',
   short_name: 'Shamo',
@@ -175,7 +196,9 @@ app.get('/manifest.webmanifest', (c) => c.json({
   background_color: '#f5f0dc',
   theme_color: '#312e81',
   icons: [
+    { src: '/icon.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
     { src: '/icon.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+    { src: '/icon.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
   ],
 }, 200, { 'Content-Type': 'application/manifest+json' }))
 
