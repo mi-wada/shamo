@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { jsx } from 'hono/jsx'
 import type { FC, PropsWithChildren } from 'hono/jsx'
+import { ICON_PNG_BASE64 } from './icon'
 
 // --- UUID v7 Helper ---
 // 48-bit unix timestamp (big-endian) + version/variant bits + random bytes.
@@ -72,6 +73,13 @@ const Layout: FC<PropsWithChildren<{ roomId?: string }>> = ({ children, roomId }
       <meta charset="UTF-8" />
       <meta name="viewport" content="width=device-width, initial-scale=1.0" />
       <title>Shamo - Shared Money Management</title>
+      <link rel="manifest" href="/manifest.webmanifest" />
+      <link rel="icon" type="image/png" href="/icon.png" />
+      <link rel="apple-touch-icon" href="/icon.png" />
+      <meta name="theme-color" content="#312e81" />
+      <meta name="mobile-web-app-capable" content="yes" />
+      <meta name="apple-mobile-web-app-capable" content="yes" />
+      <meta name="apple-mobile-web-app-status-bar-style" content="default" />
       <script src="https://cdn.tailwindcss.com"></script>
     </head>
     <body class="bg-slate-50 text-slate-900 min-h-screen antialiased">
@@ -153,6 +161,24 @@ const PaymentItem: FC<{ p: Payment; roomId: string; members?: { user_id: string;
 // --- Routes ---
 
 // 1. Landing / Room Creation
+// PWA: アイコンとマニフェスト
+app.get('/icon.png', (c) => {
+  const bytes = Uint8Array.from(atob(ICON_PNG_BASE64), (ch) => ch.charCodeAt(0))
+  return c.body(bytes, 200, { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400' })
+})
+
+app.get('/manifest.webmanifest', (c) => c.json({
+  name: 'Shamo',
+  short_name: 'Shamo',
+  start_url: '/',
+  display: 'standalone',
+  background_color: '#f5f0dc',
+  theme_color: '#312e81',
+  icons: [
+    { src: '/icon.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+  ],
+}, 200, { 'Content-Type': 'application/manifest+json' }))
+
 app.get('/', async (c) => {
   const currentUser = await getCurrentUser(c)
   const rooms = currentUser
