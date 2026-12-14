@@ -334,10 +334,12 @@ app.get('/rooms/:id/users', async (c) => {
   if (!room) return c.text("Room Not Found", 404)
 
   const users = await c.env.DB.prepare(`
-    SELECT p.* FROM user_profiles p
+    SELECT p.*, COUNT(pay.id) AS payment_count FROM user_profiles p
     JOIN room_users ru ON p.user_id = ru.user_id
+    LEFT JOIN payments pay ON pay.user_id = p.user_id AND pay.room_id = ru.room_id
     WHERE ru.room_id = ?
-  `).bind(roomId).all<UserProfile>()
+    GROUP BY p.user_id
+  `).bind(roomId).all<UserProfile & { payment_count: number }>()
 
   return c.html(
     <Layout>
@@ -373,9 +375,20 @@ app.get('/rooms/:id/users', async (c) => {
         <h2 class="text-sm font-bold text-slate-400 uppercase tracking-wider">👥 現在のメンバー ({users.results.length}人)</h2>
         <div class="bg-white rounded-2xl border border-slate-200/60 p-3 divide-y divide-slate-100">
           {users.results.map(u => (
-            <div class="flex items-center gap-3 py-2.5 first:pt-0 last:pb-0">
-              <Avatar url={u.icon_url} name={u.name} />
-              <span class="font-bold text-slate-700 text-sm">{u.name}</span>
+            <div class="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
+              <div class="flex items-center gap-3 min-w-0">
+                <Avatar url={u.icon_url} name={u.name} />
+                <span class="font-bold text-slate-700 text-sm truncate">{u.name}</span>
+              </div>
+              {u.payment_count > 0 ? (
+                <span class="text-[11px] text-slate-400 shrink-0">支払い記録あり</span>
+              ) : (
+                <form method="post" action={`/rooms/${roomId}/users/${u.user_id}/delete`} class="m-0 shrink-0">
+                  <button type="submit" class="text-xs text-red-500 hover:text-red-700 bg-red-50 hover:bg-red-100 px-2.5 py-1.5 rounded-lg transition font-bold" onclick="return confirm('このメンバーを削除してよろしいですか？')">
+                    削除
+                  </button>
+                </form>
+              )}
             </div>
           ))}
         </div>
@@ -403,6 +416,41 @@ app.post('/rooms/:id/users', async (c) => {
     c.env.DB.prepare("INSERT INTO user_profiles (user_id, name, icon_url) VALUES (?, ?, ?)").bind(userId, userName, iconUrl || '👤'),
     c.env.DB.prepare("INSERT INTO room_users (room_id, user_id, payments_total_amount, created_at) VALUES (?, ?, ?, ?)").bind(roomId, userId, 0, now)
   ])
+
+  return c.redirect(`/rooms/${roomId}/users`)
+})
+
+// 6.5. メンバー削除ロジック（支払い記録のあるメンバーは削除不可）
+app.post('/rooms/:id/users/:user_id/delete', async (c) => {
+  const roomId = c.req.param('id')
+  const userId = c.req.param('user_id')
+
+  const member = await c.env.DB.prepare(`
+    SELECT 1 FROM room_users WHERE room_id = ? AND user_id = ?
+  `).bind(roomId, userId).first()
+  if (!member) return c.text("Room or User Not Found", 404)
+
+  const paymentCount = await c.env.DB.prepare(`
+    SELECT COUNT(*) AS count FROM payments WHERE room_id = ? AND user_id = ?
+  `).bind(roomId, userId).first<{ count: number }>()
+  if ((paymentCount?.count ?? 0) > 0) {
+    return c.text('支払い記録のあるメンバーは削除できません。', 400)
+  }
+
+  await c.env.DB.prepare(`
+    DELETE FROM room_users WHERE room_id = ? AND user_id = ?
+  `).bind(roomId, userId).run()
+
+  // 他のルームにも所属していない場合はユーザー自体も削除する
+  const otherRooms = await c.env.DB.prepare(`
+    SELECT COUNT(*) AS count FROM room_users WHERE user_id = ?
+  `).bind(userId).first<{ count: number }>()
+  if ((otherRooms?.count ?? 0) === 0) {
+    await c.env.DB.batch([
+      c.env.DB.prepare("DELETE FROM user_profiles WHERE user_id = ?").bind(userId),
+      c.env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId),
+    ])
+  }
 
   return c.redirect(`/rooms/${roomId}/users`)
 })
