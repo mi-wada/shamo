@@ -36,6 +36,35 @@ type UserWithBalance = {
 
 const app = new Hono<{ Bindings: Bindings }>()
 
+// --- Current User (Cloudflare Access) ---
+// Access の JWT（Cf-Access-Jwt-Assertion）から sub を取り出す。workers.dev は無効でカスタムドメインのみのため、
+// 署名検証なしでペイロードを読んでよい前提。
+type CurrentUser = { user_id: string; name: string; icon_url: string }
+
+const getAccessSub = (c: { req: { header: (name: string) => string | undefined } }): string | null => {
+  const jwt = c.req.header('cf-access-jwt-assertion')
+  if (!jwt) return null
+  try {
+    const payload = jwt.split('.')[1]
+    const json = atob(payload.replace(/-/g, '+').replace(/_/g, '/'))
+    const claims = JSON.parse(json) as { sub?: string }
+    return claims.sub || null
+  } catch {
+    return null
+  }
+}
+
+const getCurrentUser = async (c: { env: Bindings; req: { header: (name: string) => string | undefined } }): Promise<CurrentUser | null> => {
+  const sub = getAccessSub(c)
+  if (!sub) return null
+  const user = await c.env.DB.prepare(`
+    SELECT u.id AS user_id, p.name, p.icon_url
+    FROM users u JOIN user_profiles p ON p.user_id = u.id
+    WHERE u.cf_access_sub = ?
+    `).bind(sub).first<CurrentUser>()
+  return user ?? null
+}
+
 // --- UI Components ---
 const Layout: FC<PropsWithChildren<{ roomId?: string }>> = ({ children, roomId }) => (
   <html lang="ja">
@@ -97,28 +126,37 @@ const PaymentItem: FC<{ p: Payment; roomId: string }> = ({ p, roomId }) => (
 
 // --- Routes ---
 
-// 1. Landing / Room List / Room Creation
+// 1. Landing / Room Creation
 app.get('/', async (c) => {
-  const rooms = await c.env.DB.prepare(`
-    SELECT r.*,
-           (SELECT COUNT(*) FROM room_users ru WHERE ru.room_id = r.id) AS member_count,
-           (SELECT COALESCE(SUM(amount), 0) FROM payments pay WHERE pay.room_id = r.id) AS total_amount
-    FROM rooms r
-    ORDER BY r.created_at DESC
-  `).all<Room & { member_count: number; total_amount: number }>()
+  const currentUser = await getCurrentUser(c)
+  const rooms = currentUser
+    ? (await c.env.DB.prepare(`
+        SELECT r.*,
+               (SELECT COUNT(*) FROM room_users ru2 WHERE ru2.room_id = r.id) AS member_count,
+               (SELECT COALESCE(SUM(amount), 0) FROM payments pay WHERE pay.room_id = r.id) AS total_amount
+        FROM rooms r
+        JOIN room_users ru ON ru.room_id = r.id
+        WHERE ru.user_id = ?
+        ORDER BY r.created_at DESC
+      `).bind(currentUser.user_id).all<Room & { member_count: number; total_amount: number }>()).results
+    : []
 
   return c.html(
     <Layout>
       <div class="text-center py-8 space-y-4">
         <h1 class="text-4xl font-extrabold tracking-tight text-slate-900">共有でお金を<br />管理する。</h1>
         <p class="text-sm text-slate-500 max-w-sm mx-auto">割り勘や旅費の精算に。ログインやアプリのインストールは不要。ルームURLを共有するだけ。</p>
+        {currentUser && (
+          <p class="text-xs text-slate-400">ログイン中: {currentUser.name}</p>
+        )}
       </div>
 
-      {rooms.results.length > 0 && (
+
+      {rooms.length > 0 && (
         <section class="space-y-3">
-          <h2 class="text-sm font-bold text-slate-400 uppercase tracking-wider">🏠 ルーム一覧 ({rooms.results.length}件)</h2>
+          <h2 class="text-sm font-bold text-slate-400 uppercase tracking-wider">🏠 あなたのルーム ({rooms.length}件)</h2>
           <div class="space-y-2">
-            {rooms.results.map(r => (
+            {rooms.map(r => (
               <a href={`/rooms/${r.id}`} class="block bg-white p-4 rounded-2xl border border-slate-200/60 shadow-sm hover:border-indigo-300 transition">
                 <div class="flex items-center justify-between gap-3">
                   <div class="flex items-center gap-2 min-w-0">
@@ -140,14 +178,6 @@ app.get('/', async (c) => {
           <label class="block text-xs font-bold text-slate-400 mb-1">ルーム名</label>
           <input name="room_name" placeholder="沖縄旅行、シェアハウスの生活費など" class="w-full border border-slate-200 p-3 rounded-xl bg-slate-50/50 outline-none focus:border-indigo-500 text-sm" required />
         </div>
-        <div>
-          <label class="block text-xs font-bold text-slate-400 mb-1">あなたの名前</label>
-          <input name="user_name" placeholder="たろう" class="w-full border border-slate-200 p-3 rounded-xl bg-slate-50/50 outline-none focus:border-indigo-500 text-sm" required />
-        </div>
-        <div>
-          <label class="block text-xs font-bold text-slate-400 mb-1">アイコン画像URL（任意）</label>
-          <input name="icon_url" placeholder="https://..." class="w-full border border-slate-200 p-3 rounded-xl bg-slate-50/50 outline-none focus:border-indigo-500 text-sm" />
-        </div>
         <button type="submit" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3.5 rounded-xl transition shadow-sm">
           ルームを作成する
         </button>
@@ -160,26 +190,21 @@ app.get('/', async (c) => {
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
 const isPositiveInt = (v: string): boolean => /^[1-9]\d*$/.test(v)
 
-// 2. Room Creation Logic
+// 2. Room Creation Logic（作成者はログイン中のユーザー）
 app.post('/rooms', async (c) => {
+  const currentUser = await getCurrentUser(c)
+  if (!currentUser) return c.text('ユーザーが紐付けられていません。', 403)
+
   const body = await c.req.parseBody()
   const roomName = str(body.room_name)
-  const userName = str(body.user_name)
-  const iconUrl = str(body.icon_url)
-
-  if (!roomName || !userName) {
-    return c.text('ルーム名と名前は必須です。', 400)
-  }
+  if (!roomName) return c.text('ルーム名は必須です。', 400)
 
   const roomId = uuidv7()
-  const userId = crypto.randomUUID()
   const now = new Date().toISOString()
 
   await c.env.DB.batch([
-    c.env.DB.prepare("INSERT INTO users (id, created_at) VALUES (?, ?)").bind(userId, now),
-    c.env.DB.prepare("INSERT INTO user_profiles (user_id, name, icon_url) VALUES (?, ?, ?)").bind(userId, userName, iconUrl || '👤'),
     c.env.DB.prepare("INSERT INTO rooms (id, name, emoji, created_at) VALUES (?, ?, ?, ?)").bind(roomId, roomName, '💰', now),
-    c.env.DB.prepare("INSERT INTO room_users (room_id, user_id, payments_total_amount, created_at) VALUES (?, ?, ?, ?)").bind(roomId, userId, 0, now)
+    c.env.DB.prepare("INSERT INTO room_users (room_id, user_id, payments_total_amount, created_at) VALUES (?, ?, ?, ?)").bind(roomId, currentUser.user_id, 0, now)
   ])
 
   return c.redirect(`/rooms/${roomId}`)
@@ -228,6 +253,8 @@ app.get('/rooms/:id', async (c) => {
 
   const totalAmount = sumResult?.total || 0
 
+  const currentUser = await getCurrentUser(c)
+
   return c.html(
     <Layout roomId={roomId}>
       <div class="bg-white p-5 rounded-2xl border border-slate-200/60 shadow-sm flex flex-col gap-3">
@@ -265,7 +292,7 @@ app.get('/rooms/:id', async (c) => {
             <div>
               <label class="block text-[10px] font-black text-slate-400 mb-1">支払った人</label>
               <select name="user_id" class="w-full border border-slate-200 p-2.5 rounded-xl bg-slate-50/50 text-sm font-medium outline-none" required>
-                {usersWithBalance.results.map(u => <option value={u.user_id}>{u.name}</option>)}
+                {usersWithBalance.results.map(u => <option value={u.user_id} selected={u.user_id === currentUser?.user_id}>{u.name}</option>)}
               </select>
             </div>
             <div>
@@ -369,6 +396,12 @@ app.get('/rooms/:id/users', async (c) => {
     GROUP BY p.user_id
   `).bind(roomId).all<UserProfile & { payment_count: number }>()
 
+  const nonMembers = await c.env.DB.prepare(`
+    SELECT p.* FROM user_profiles p
+    WHERE p.user_id NOT IN (SELECT user_id FROM room_users WHERE room_id = ?)
+    ORDER BY p.name
+  `).bind(roomId).all<UserProfile>()
+
   return c.html(
     <Layout>
       <div class="space-y-2">
@@ -384,20 +417,20 @@ app.get('/rooms/:id/users', async (c) => {
         <p class="text-[11px] text-indigo-500">このURLをLINEやメッセージで送ると、他の人も同じルームに参加できます。</p>
       </div>
 
-      <form method="post" action={`/rooms/${roomId}/users`} class="bg-white p-5 rounded-2xl border border-slate-200/60 shadow-sm space-y-4">
-        <h2 class="text-sm font-bold text-slate-400 uppercase tracking-wider">➕ メンバーを追加する</h2>
-        <div>
-          <label class="block text-xs font-bold text-slate-500 mb-1">名前</label>
-          <input name="user_name" placeholder="はなこ" class="w-full border border-slate-200 p-3 rounded-xl bg-slate-50/50 text-sm outline-none focus:border-indigo-500" required />
-        </div>
-        <div>
-          <label class="block text-xs font-bold text-slate-500 mb-1">アイコン画像URL（任意）</label>
-          <input name="icon_url" placeholder="https://..." class="w-full border border-slate-200 p-3 rounded-xl bg-slate-50/50 text-sm outline-none focus:border-indigo-500" />
-        </div>
-        <button type="submit" class="w-full bg-slate-800 hover:bg-slate-900 text-white font-bold py-3 rounded-xl transition text-sm">
-          メンバーを追加
-        </button>
-      </form>
+      {nonMembers.results.length > 0 && (
+        <form method="post" action={`/rooms/${roomId}/users`} class="bg-white p-5 rounded-2xl border border-slate-200/60 shadow-sm space-y-4">
+          <h2 class="text-sm font-bold text-slate-400 uppercase tracking-wider">➕ メンバーを追加する</h2>
+          <div>
+            <label class="block text-xs font-bold text-slate-500 mb-1">既存ユーザー</label>
+            <select name="user_id" class="w-full border border-slate-200 p-3 rounded-xl bg-slate-50/50 text-sm outline-none focus:border-indigo-500" required>
+              {nonMembers.results.map(u => <option value={u.user_id}>{u.name}</option>)}
+            </select>
+          </div>
+          <button type="submit" class="w-full bg-slate-800 hover:bg-slate-900 text-white font-bold py-3 rounded-xl transition text-sm">
+            メンバーを追加
+          </button>
+        </form>
+      )}
 
       <section class="space-y-2">
         <h2 class="text-sm font-bold text-slate-400 uppercase tracking-wider">👥 現在のメンバー ({users.results.length}人)</h2>
@@ -425,25 +458,21 @@ app.get('/rooms/:id/users', async (c) => {
   )
 })
 
-// 6. ユーザー登録ロジック
+// 6. メンバー追加ロジック（既存ユーザーをルームに追加）
 app.post('/rooms/:id/users', async (c) => {
   const roomId = c.req.param('id')
   const body = await c.req.parseBody()
-  const userName = str(body.user_name)
-  const iconUrl = str(body.icon_url)
+  const userId = str(body.user_id)
 
   const room = await c.env.DB.prepare("SELECT id FROM rooms WHERE id = ?").bind(roomId).first<Room>()
   if (!room) return c.text("Room Not Found", 404)
-  if (!userName) return c.text('名前は必須です。', 400)
 
-  const userId = crypto.randomUUID()
-  const now = new Date().toISOString()
+  const user = await c.env.DB.prepare("SELECT id FROM users WHERE id = ?").bind(userId).first()
+  if (!user) return c.text("User Not Found", 404)
 
-  await c.env.DB.batch([
-    c.env.DB.prepare("INSERT INTO users (id, created_at) VALUES (?, ?)").bind(userId, now),
-    c.env.DB.prepare("INSERT INTO user_profiles (user_id, name, icon_url) VALUES (?, ?, ?)").bind(userId, userName, iconUrl || '👤'),
-    c.env.DB.prepare("INSERT INTO room_users (room_id, user_id, payments_total_amount, created_at) VALUES (?, ?, ?, ?)").bind(roomId, userId, 0, now)
-  ])
+  await c.env.DB.prepare(`
+    INSERT OR IGNORE INTO room_users (room_id, user_id, payments_total_amount, created_at) VALUES (?, ?, ?, ?)
+  `).bind(roomId, userId, 0, new Date().toISOString()).run()
 
   return c.redirect(`/rooms/${roomId}/users`)
 })
