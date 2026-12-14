@@ -97,14 +97,42 @@ const PaymentItem: FC<{ p: Payment; roomId: string }> = ({ p, roomId }) => (
 
 // --- Routes ---
 
-// 1. Landing / Room Creation
-app.get('/', (c) => {
+// 1. Landing / Room List / Room Creation
+app.get('/', async (c) => {
+  const rooms = await c.env.DB.prepare(`
+    SELECT r.*,
+           (SELECT COUNT(*) FROM room_users ru WHERE ru.room_id = r.id) AS member_count,
+           (SELECT COALESCE(SUM(amount), 0) FROM payments pay WHERE pay.room_id = r.id) AS total_amount
+    FROM rooms r
+    ORDER BY r.created_at DESC
+  `).all<Room & { member_count: number; total_amount: number }>()
+
   return c.html(
     <Layout>
       <div class="text-center py-8 space-y-4">
         <h1 class="text-4xl font-extrabold tracking-tight text-slate-900">共有でお金を<br />管理する。</h1>
         <p class="text-sm text-slate-500 max-w-sm mx-auto">割り勘や旅費の精算に。ログインやアプリのインストールは不要。ルームURLを共有するだけ。</p>
       </div>
+
+      {rooms.results.length > 0 && (
+        <section class="space-y-3">
+          <h2 class="text-sm font-bold text-slate-400 uppercase tracking-wider">🏠 ルーム一覧 ({rooms.results.length}件)</h2>
+          <div class="space-y-2">
+            {rooms.results.map(r => (
+              <a href={`/rooms/${r.id}`} class="block bg-white p-4 rounded-2xl border border-slate-200/60 shadow-sm hover:border-indigo-300 transition">
+                <div class="flex items-center justify-between gap-3">
+                  <div class="flex items-center gap-2 min-w-0">
+                    <span class="text-xl">{r.emoji}</span>
+                    <span class="font-bold text-slate-800 truncate">{r.name}</span>
+                  </div>
+                  <span class="font-mono font-black text-indigo-600 shrink-0">¥{r.total_amount.toLocaleString()}</span>
+                </div>
+                <div class="text-xs text-slate-400 mt-1">メンバー {r.member_count}人</div>
+              </a>
+            ))}
+          </div>
+        </section>
+      )}
 
       <form method="post" action="/rooms" class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200/60 space-y-4">
         <h2 class="text-lg font-bold text-slate-800">新しいルームを作成</h2>
