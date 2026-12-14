@@ -102,25 +102,51 @@ const Avatar: FC<{ url: string; name: string }> = ({ url, name }) => {
 }
 
 // 支払い項目コンポーネント（ダッシュボードと全件表示ページで共通化・削除ボタン付 💡）
-const PaymentItem: FC<{ p: Payment; roomId: string }> = ({ p, roomId }) => (
-  <div class="bg-white p-3.5 rounded-xl border border-slate-200/50 shadow-sm flex items-center justify-between gap-3">
-    <div class="flex items-center gap-3 min-w-0">
-      <Avatar url={p.icon_url} name={p.name} />
-      <div class="min-w-0">
-        <div class="font-bold text-slate-800 text-sm truncate">{p.name}</div>
-        <div class="text-xs text-slate-500 truncate">{p.note || '支出の記録'}</div>
+const PaymentItem: FC<{ p: Payment; roomId: string; members?: { user_id: string; name: string }[] }> = ({ p, roomId, members }) => (
+  <div class="bg-white p-3.5 rounded-xl border border-slate-200/50 shadow-sm">
+    <div class="flex items-center justify-between gap-3">
+      <div class="flex items-center gap-3 min-w-0">
+        <Avatar url={p.icon_url} name={p.name} />
+        <div class="min-w-0">
+          <div class="font-bold text-slate-800 text-sm truncate">{p.name}</div>
+          <div class="text-xs text-slate-500 truncate">{p.note || '支出の記録'}</div>
+        </div>
+      </div>
+      <div class="flex items-center gap-2.5 shrink-0">
+        <div class="font-mono font-black text-slate-900 text-base">
+          ¥{p.amount.toLocaleString()}
+        </div>
+        <form method="post" action={`/rooms/${roomId}/payments/${p.id}/delete`} class="m-0">
+          <button type="submit" class="text-xs text-red-500 hover:text-red-700 bg-red-50 hover:bg-red-100 p-1.5 rounded-lg transition font-bold" onclick="return confirm('この支払いを削除してよろしいですか？')">
+            ✕
+          </button>
+        </form>
       </div>
     </div>
-    <div class="flex items-center gap-2.5 shrink-0">
-      <div class="font-mono font-black text-slate-900 text-base">
-        ¥{p.amount.toLocaleString()}
-      </div>
-      <form method="post" action={`/rooms/${roomId}/payments/${p.id}/delete`} class="m-0">
-        <button type="submit" class="text-xs text-red-500 hover:text-red-700 bg-red-50 hover:bg-red-100 p-1.5 rounded-lg transition font-bold" onclick="return confirm('この支払いを削除してよろしいですか？')">
-          ✕
-        </button>
-      </form>
-    </div>
+    {members && members.length > 0 && (
+      <details class="mt-2">
+        <summary class="text-xs font-bold text-indigo-600 cursor-pointer">✏️ 編集</summary>
+        <form method="post" action={`/rooms/${roomId}/payments/${p.id}/edit`} class="mt-2 space-y-2">
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label class="block text-xs font-bold text-slate-500 mb-1">支払った人</label>
+              <select name="user_id" class="w-full border rounded-lg p-2 text-sm bg-slate-50">
+                {members.map(m => <option value={m.user_id} selected={m.user_id === p.user_id}>{m.name}</option>)}
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-500 mb-1">金額（円）</label>
+              <input type="number" name="amount" value={p.amount} min="1" required class="w-full border rounded-lg p-2 text-sm bg-slate-50" />
+            </div>
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-slate-500 mb-1">メモ</label>
+            <input type="text" name="note" value={p.note || ''} class="w-full border rounded-lg p-2 text-sm bg-slate-50" />
+          </div>
+          <button type="submit" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 rounded-lg text-sm transition">保存する</button>
+        </form>
+      </details>
+    )}
   </div>
 )
 
@@ -328,7 +354,7 @@ app.get('/rooms/:id', async (c) => {
           ) : (
             <>
               {payments.results.map(p => (
-                <PaymentItem p={p} roomId={roomId} />
+                <PaymentItem p={p} roomId={roomId} members={usersWithBalance.results} />
               ))}
               {totalCount > 20 && (
                 <div class="pt-2 text-center">
@@ -359,6 +385,12 @@ app.get('/rooms/:id/payments', async (c) => {
     ORDER BY pay.created_at DESC
   `).bind(roomId).all<Payment>()
 
+  const members = await c.env.DB.prepare(`
+    SELECT p.user_id, p.name FROM user_profiles p
+    JOIN room_users ru ON p.user_id = ru.user_id
+    WHERE ru.room_id = ?
+  `).bind(roomId).all<{ user_id: string; name: string }>()
+
   return c.html(
     <Layout>
       <div class="space-y-2">
@@ -374,7 +406,7 @@ app.get('/rooms/:id/payments', async (c) => {
           </div>
         ) : (
           payments.results.map(p => (
-            <PaymentItem p={p} roomId={roomId} />
+            <PaymentItem p={p} roomId={roomId} members={members.results} />
           ))
         )}
       </div>
@@ -532,6 +564,31 @@ app.post('/rooms/:id/payments', async (c) => {
     VALUES (?, ?, ?, ?, ?, ?)
   `).bind(paymentId, roomId, str(body.user_id), Number(amountStr), str(body.note), now).run()
 
+  return c.redirect(`/rooms/${roomId}`)
+})
+
+// 支払い編集
+app.post('/rooms/:id/payments/:payment_id/edit', async (c) => {
+  const roomId = c.req.param('id')
+  const paymentId = c.req.param('payment_id')
+  const body = await c.req.parseBody()
+  const amountStr = str(body.amount)
+
+  const userInRoom = await c.env.DB.prepare(`
+    SELECT 1 FROM room_users WHERE room_id = ? AND user_id = ?
+  `).bind(roomId, str(body.user_id)).first()
+  if (!userInRoom) return c.text("Room or User Not Found", 404)
+  if (!isPositiveInt(amountStr)) return c.text('金額は1以上の整数で入力してください。', 400)
+
+  await c.env.DB.prepare(`
+    UPDATE payments SET user_id = ?, amount = ?, note = ?
+    WHERE id = ? AND room_id = ?
+  `).bind(str(body.user_id), Number(amountStr), str(body.note), paymentId, roomId).run()
+
+  const referer = c.req.header('referer')
+  if (referer && referer.endsWith('/payments')) {
+    return c.redirect(`/rooms/${roomId}/payments`)
+  }
   return c.redirect(`/rooms/${roomId}`)
 })
 
