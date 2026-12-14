@@ -23,6 +23,9 @@ function uuidv7(): string {
 // --- Types ---
 type Bindings = {
   DB: D1Database
+  // 任意: 設定すると iss / aud を固定して検証する
+  CF_ACCESS_TEAM_DOMAIN?: string // 例: "your-team.cloudflareaccess.com"
+  CF_ACCESS_AUD?: string // AccessアプリケーションのAUDタグ
 }
 
 type UserProfile = { user_id: string; name: string; icon_url: string }
@@ -38,25 +41,63 @@ type UserWithBalance = {
 const app = new Hono<{ Bindings: Bindings }>()
 
 // --- Current User (Cloudflare Access) ---
-// Access の JWT（Cf-Access-Jwt-Assertion）から sub を取り出す。workers.dev は無効でカスタムドメインのみのため、
-// 署名検証なしでペイロードを読んでよい前提。
+// Access の JWT（Cf-Access-Jwt-Assertion）を署名検証して sub を取り出す。
 type CurrentUser = { user_id: string; name: string; icon_url: string }
 
-const getAccessSub = (c: { req: { header: (name: string) => string | undefined } }): string | null => {
-  const jwt = c.req.header('cf-access-jwt-assertion')
-  if (!jwt) return null
+const b64urlToBytes = (s: string): Uint8Array => {
+  const b64 = s.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(s.length / 4) * 4, '=')
+  return Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0))
+}
+
+// JWKSキャッシュ（kid -> CryptoKey）
+const jwksCache = new Map<string, CryptoKey>()
+
+const verifyAccessJwt = async (jwt: string, env: Bindings): Promise<string | null> => {
   try {
-    const payload = jwt.split('.')[1]
-    const json = atob(payload.replace(/-/g, '+').replace(/_/g, '/'))
-    const claims = JSON.parse(json) as { sub?: string }
-    return claims.sub || null
+    const [headerB64, payloadB64, signatureB64] = jwt.split('.')
+    if (!headerB64 || !payloadB64 || !signatureB64) return null
+    const header = JSON.parse(new TextDecoder().decode(b64urlToBytes(headerB64))) as { kid?: string; alg?: string }
+    const claims = JSON.parse(new TextDecoder().decode(b64urlToBytes(payloadB64))) as {
+      sub?: string; iss?: string; aud?: string | string[]; exp?: number
+    }
+    if (header.alg !== 'RS256' || !header.kid || !claims.sub || !claims.iss) return null
+    if (!claims.exp || claims.exp * 1000 < Date.now()) return null
+
+    const issUrl = new URL(claims.iss)
+    if (issUrl.protocol !== 'https:' || !issUrl.hostname.endsWith('.cloudflareaccess.com')) return null
+    if (env.CF_ACCESS_TEAM_DOMAIN && issUrl.hostname !== env.CF_ACCESS_TEAM_DOMAIN) return null
+    if (env.CF_ACCESS_AUD) {
+      const auds = Array.isArray(claims.aud) ? claims.aud : [claims.aud]
+      if (!auds.includes(env.CF_ACCESS_AUD)) return null
+    }
+
+    let key = jwksCache.get(header.kid)
+    if (!key) {
+      const res = await fetch(`https://${issUrl.hostname}/cdn-cgi/access/certs`)
+      if (!res.ok) return null
+      const jwks = await res.json() as { keys: (JsonWebKey & { kid: string })[] }
+      const jwk = jwks.keys.find((k) => k.kid === header.kid)
+      if (!jwk) return null
+      key = await crypto.subtle.importKey(
+        'jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']
+      )
+      jwksCache.set(header.kid, key)
+    }
+
+    const ok = await crypto.subtle.verify(
+      'RSASSA-PKCS1-v1_5', key, b64urlToBytes(signatureB64),
+      new TextEncoder().encode(`${headerB64}.${payloadB64}`)
+    )
+    return ok ? claims.sub : null
   } catch {
     return null
   }
 }
 
 const getCurrentUser = async (c: { env: Bindings; req: { header: (name: string) => string | undefined } }): Promise<CurrentUser | null> => {
-  const sub = getAccessSub(c)
+  const jwt = c.req.header('cf-access-jwt-assertion')
+  if (!jwt) return null
+  const sub = await verifyAccessJwt(jwt, c.env)
   if (!sub) return null
   const user = await c.env.DB.prepare(`
     SELECT u.id AS user_id, p.name, p.icon_url
