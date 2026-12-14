@@ -4,6 +4,10 @@
   "main": "src/index.tsx",
   "compatibility_date": "2026-05-29",
   "workers_dev": false,
+  "vars": {
+    "CF_ACCESS_TEAM_DOMAIN": "mi-wada.cloudflareaccess.com",
+    "CF_ACCESS_AUD": "a060cc9161e53321bec8e1fd56e6ddc5bf6caa917f39ca746ab8d8ba3cd21b11"
+  },
   "routes": [
     {
       "pattern": "shamo.mi-wada.com",
