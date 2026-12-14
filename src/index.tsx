@@ -125,7 +125,7 @@ const PaymentItem: FC<{ p: Payment; roomId: string; members?: { user_id: string;
     </div>
     {members && members.length > 0 && (
       <details class="mt-2">
-        <summary class="text-xs font-bold text-indigo-600 cursor-pointer">✏️ 編集</summary>
+        <summary class="text-xs font-bold text-indigo-600 cursor-pointer">編集</summary>
         <form method="post" action={`/rooms/${roomId}/payments/${p.id}/edit`} class="mt-2 space-y-2">
           <div class="grid grid-cols-2 gap-2">
             <div>
