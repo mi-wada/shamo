@@ -36,6 +36,38 @@ type UserWithBalance = {
 
 const app = new Hono<{ Bindings: Bindings }>()
 
+// --- Current User (Cloudflare Access) ---
+// Access の JWT（Cf-Access-Jwt-Assertion）から sub と email を取り出す。
+// 識別子は sub（email は表示用）。workers.dev は無効でカスタムドメインのみのため、
+// 署名検証なしでペイロードを読んでよい前提。
+type CurrentUser = { user_id: string; name: string; icon_url: string; email: string }
+type AccessIdentity = { sub: string; email: string }
+
+const getAccessIdentity = (c: { req: { header: (name: string) => string | undefined } }): AccessIdentity | null => {
+  const jwt = c.req.header('cf-access-jwt-assertion')
+  if (!jwt) return null
+  try {
+    const payload = jwt.split('.')[1]
+    const json = atob(payload.replace(/-/g, '+').replace(/_/g, '/'))
+    const claims = JSON.parse(json) as { sub?: string; email?: string }
+    if (!claims.sub) return null
+    return { sub: claims.sub, email: (claims.email || '').trim().toLowerCase() }
+  } catch {
+    return null
+  }
+}
+
+const getCurrentUser = async (c: { env: Bindings; req: { header: (name: string) => string | undefined } }): Promise<CurrentUser | null> => {
+  const identity = getAccessIdentity(c)
+  if (!identity) return null
+  const user = await c.env.DB.prepare(`
+    SELECT u.id AS user_id, p.name, p.icon_url, u.email
+    FROM users u JOIN user_profiles p ON p.user_id = u.id
+    WHERE u.cf_access_sub = ?
+  `).bind(identity.sub).first<CurrentUser>()
+  return user ?? null
+}
+
 // --- UI Components ---
 const Layout: FC<PropsWithChildren<{ roomId?: string }>> = ({ children, roomId }) => (
   <html lang="ja">
@@ -98,13 +130,49 @@ const PaymentItem: FC<{ p: Payment; roomId: string }> = ({ p, roomId }) => (
 // --- Routes ---
 
 // 1. Landing / Room Creation
-app.get('/', (c) => {
+app.get('/', async (c) => {
+  const identity = getAccessIdentity(c)
+  const currentUser = await getCurrentUser(c)
+  // 未紐付けの場合は、既存メンバーから自分を選んで紐付けてもらう
+  const unboundUsers = identity && !currentUser
+    ? (await c.env.DB.prepare(`
+        SELECT p.* FROM user_profiles p
+        JOIN users u ON u.id = p.user_id
+        WHERE u.cf_access_sub IS NULL
+        ORDER BY p.name
+      `).all<UserProfile>()).results
+    : []
+
   return c.html(
     <Layout>
       <div class="text-center py-8 space-y-4">
         <h1 class="text-4xl font-extrabold tracking-tight text-slate-900">共有でお金を<br />管理する。</h1>
         <p class="text-sm text-slate-500 max-w-sm mx-auto">割り勘や旅費の精算に。ログインやアプリのインストールは不要。ルームURLを共有するだけ。</p>
+        {currentUser && (
+          <p class="text-xs text-slate-400">ログイン中: {currentUser.name} ({currentUser.email})</p>
+        )}
       </div>
+
+      {identity && !currentUser && (
+        <section class="bg-amber-50 p-5 rounded-2xl border border-amber-200 shadow-sm space-y-3">
+          <h2 class="text-sm font-bold text-amber-800">👤 アカウントの紐付け</h2>
+          <p class="text-xs text-amber-700">{identity.email} はまだメンバーと紐付いていません。あなたはどのメンバーですか？</p>
+          <div class="space-y-2">
+            {unboundUsers.map(u => (
+              <form method="post" action="/bind" class="m-0">
+                <input type="hidden" name="user_id" value={u.user_id} />
+                <button type="submit" class="w-full bg-white hover:bg-amber-100 border border-amber-200 rounded-xl px-4 py-3 flex items-center gap-3 transition text-left">
+                  <Avatar url={u.icon_url} name={u.name} />
+                  <span class="font-bold text-slate-700 text-sm">{u.name}</span>
+                </button>
+              </form>
+            ))}
+            {unboundUsers.length === 0 && (
+              <p class="text-xs text-amber-700">紐付け可能なメンバーがいません。ルームを作成するか、メンバー追加を依頼してください。</p>
+            )}
+          </div>
+        </section>
+      )}
 
       <form method="post" action="/rooms" class="bg-white p-5 rounded-2xl shadow-sm border border-slate-200/60 space-y-4">
         <h2 class="text-lg font-bold text-slate-800">新しいルームを作成</h2>
@@ -126,6 +194,27 @@ app.get('/', (c) => {
       </form>
     </Layout>
   )
+})
+
+// 1.5. アカウント紐付け（Accessのメールアドレス ↔ 既存メンバー）
+app.post('/bind', async (c) => {
+  const identity = getAccessIdentity(c)
+  if (!identity) return c.text('Cloudflare Access 経由でのみ紐付けできます。', 403)
+
+  const body = await c.req.parseBody()
+  const userId = str(body.user_id)
+  if (!userId) return c.text('メンバーが指定されていません。', 400)
+
+  // 既に別のメンバーに紐付いている場合は上書きしない
+  const existing = await getCurrentUser(c)
+  if (existing) return c.redirect('/')
+
+  const result = await c.env.DB.prepare(`
+    UPDATE users SET cf_access_sub = ?, email = ? WHERE id = ? AND cf_access_sub IS NULL
+  `).bind(identity.sub, identity.email, userId).run()
+  if (!result.meta.changes) return c.text('そのメンバーは既に紐付け済みです。', 409)
+
+  return c.redirect('/')
 })
 
 // --- Validation Helpers ---
@@ -200,6 +289,8 @@ app.get('/rooms/:id', async (c) => {
 
   const totalAmount = sumResult?.total || 0
 
+  const currentUser = await getCurrentUser(c)
+
   return c.html(
     <Layout roomId={roomId}>
       <div class="bg-white p-5 rounded-2xl border border-slate-200/60 shadow-sm flex flex-col gap-3">
@@ -237,7 +328,7 @@ app.get('/rooms/:id', async (c) => {
             <div>
               <label class="block text-[10px] font-black text-slate-400 mb-1">支払った人</label>
               <select name="user_id" class="w-full border border-slate-200 p-2.5 rounded-xl bg-slate-50/50 text-sm font-medium outline-none" required>
-                {usersWithBalance.results.map(u => <option value={u.user_id}>{u.name}</option>)}
+                {usersWithBalance.results.map(u => <option value={u.user_id} selected={u.user_id === currentUser?.user_id}>{u.name}</option>)}
               </select>
             </div>
             <div>
